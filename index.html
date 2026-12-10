@@ -842,6 +842,8 @@ const LOCAL_TEST = false;
 const SUPABASE_URL = "https://efhywlurhjrdbnhbxqsl.supabase.co";
 const SUPABASE_KEY = "sb_publishable_zKCpVfvTRQYdFGOfc5EkOw_JU8CIJzF";
 const LEAD_FILES_BUCKET = "crm-lead-files";
+const ATTACHMENT_LINK_TTL_SECONDS = 300;
+const ATTACHMENT_LINK_REFRESH_MS = 30_000;
 let sb = null;
 let currentUser = null;
 let currentProfile = null;
@@ -939,7 +941,8 @@ function attachmentsForLead(leadId){
   return leadAttachments.filter(a=>a.lead_id===leadId).sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
 }
 function attachmentPreviewUrl(a){
-  return a.data_url||a.signed_url||a.preview_url||"";
+  const signedUrl=a.signed_until>Date.now()?a.signed_url:"";
+  return a.data_url||signedUrl||a.preview_url||"";
 }
 function normalizeAttachmentRow(a){
   return {
@@ -951,32 +954,38 @@ function normalizeAttachmentRow(a){
     storage_path:a.storage_path||null,
     created_by:a.created_by,
     created_at:a.created_at,
-    signed_url:a.signed_url||null,
-    signed_until:a.signed_until||0
+    signed_url:null,
+    signed_until:0
   };
+}
+function hasFreshAttachmentUrl(a){
+  return !!a.signed_url && a.signed_until>Date.now()+ATTACHMENT_LINK_REFRESH_MS;
 }
 async function getSignedAttachmentUrl(a){
   if(LOCAL_TEST)return a.data_url||"";
-  if(a.signed_url && Number(a.signed_until||0)>Date.now()+60000)return a.signed_url;
-  const r=await sb.storage.from(LEAD_FILES_BUCKET).createSignedUrl(a.storage_path,3600);
+  if(hasFreshAttachmentUrl(a))return a.signed_url;
+  const expiresAt=Date.now()+ATTACHMENT_LINK_TTL_SECONDS*1000;
+  const r=await sb.storage.from(LEAD_FILES_BUCKET).createSignedUrl(a.storage_path,ATTACHMENT_LINK_TTL_SECONDS);
   if(r.error)throw new Error(r.error.message);
-  a.signed_url=r.data?.signedUrl||r.data?.signedURL||"";
-  a.signed_until=Date.now()+3500*1000;
+  a.signed_url=r.data?.signedUrl||"";
+  a.signed_until=a.signed_url?expiresAt:0;
   return a.signed_url;
 }
 async function hydrateLeadAttachmentUrls(leadId){
   if(LOCAL_TEST)return;
-  const arr=attachmentsForLead(leadId).filter(a=>String(a.type||"").startsWith("image/") && a.storage_path);
-  const needs=arr.filter(a=>!a.signed_url || Number(a.signed_until||0)<=Date.now()+60000);
+  const needs=attachmentsForLead(leadId).filter(a=>
+    String(a.type||"").startsWith("image/") && a.storage_path && !hasFreshAttachmentUrl(a));
   if(!needs.length)return;
   try{
-    const r=await sb.storage.from(LEAD_FILES_BUCKET).createSignedUrls(needs.map(a=>a.storage_path),3600);
+    const expiresAt=Date.now()+ATTACHMENT_LINK_TTL_SECONDS*1000;
+    const r=await sb.storage.from(LEAD_FILES_BUCKET).createSignedUrls(needs.map(a=>a.storage_path),ATTACHMENT_LINK_TTL_SECONDS);
     if(r.error)throw r.error;
-    (r.data||[]).forEach((row,idx)=>{
-      const a=needs[idx];
-      if(!a)return;
-      a.signed_url=row.signedUrl||row.signedURL||"";
-      a.signed_until=Date.now()+3500*1000;
+    const urls=new Map((r.data||[]).filter(row=>!row.error && row.signedUrl).map(row=>[row.path,row.signedUrl]));
+    needs.forEach(a=>{
+      const url=urls.get(a.storage_path);
+      if(!url)return;
+      a.signed_url=url;
+      a.signed_until=expiresAt;
     });
     if(selectedProfileLeadId===leadId)renderLeadAttachments(leadId);
   }catch(e){
@@ -991,7 +1000,7 @@ function renderLeadAttachments(leadId){
     const image=String(a.type||"").startsWith("image/");
     const preview=attachmentPreviewUrl(a);
     return `<div class="attachment-item">
-      ${image&&preview?`<img class="attachment-thumb" src="${preview}" alt="${esc(a.name)}">`:``}
+      ${image&&preview?`<img class="attachment-thumb" src="${esc(preview)}" alt="${esc(a.name)}">`:``}
       <div class="attachment-name" title="${esc(a.name)}">${esc(a.name)}</div>
       <div class="attachment-meta">${esc(a.type||"File")} · ${esc(attachmentSizeLabel(a.size))}</div>
       <div class="attachment-meta">Added ${esc(fmtShort(a.created_at))} · ${esc(profileName(a.created_by))}</div>
@@ -1043,9 +1052,9 @@ function renderPendingLeadAttachments(){
   if(!box)return;
   box.innerHTML=pendingLeadAttachments.length?pendingLeadAttachments.map(a=>{
     const image=String(a.type||"").startsWith("image/");
-    const preview=a.data_url||a.signed_url||a.preview_url||"";
+    const preview=attachmentPreviewUrl(a);
     return `<div class="attachment-item">
-      ${image&&preview?`<img class="attachment-thumb" src="${preview}" alt="${esc(a.name)}">`:``}
+      ${image&&preview?`<img class="attachment-thumb" src="${esc(preview)}" alt="${esc(a.name)}">`:``}
       <div class="attachment-name" title="${esc(a.name)}">${esc(a.name)}</div>
       <div class="attachment-meta">${esc(a.type||"File")} · ${esc(attachmentSizeLabel(a.size))}</div>
       <div class="attachment-actions"><button class="btn danger" type="button" data-remove-pending-file="${a.temp_id}">Remove</button></div>
@@ -1113,6 +1122,7 @@ function stageExistingLeadAttachments(leadId){
     size:a.size,
     data_url:a.data_url||null,
     signed_url:a.signed_url||null,
+    signed_until:a.signed_until||0,
     storage_path:a.storage_path||null
   }));
 }
@@ -1133,7 +1143,7 @@ async function uploadFileToLead(leadId,file){
   if(file.size>10*1024*1024)throw new Error(`${file.name} is larger than 10 MB.`);
   const path=`${leadId}/${crypto.randomUUID()}-${safeStorageFileName(file.name)}`;
   const up=await sb.storage.from(LEAD_FILES_BUCKET).upload(path,file,{
-    cacheControl:"3600",
+    cacheControl:String(ATTACHMENT_LINK_TTL_SECONDS),
     upsert:false,
     contentType:file.type||"application/octet-stream"
   });
@@ -2577,7 +2587,27 @@ async function saveTargets(){
   if(r.data?.conflict)return toast("Weekly targets were changed by another manager. Reopen Weekly Targets and review the latest values.");
   hide("targetsModal");targetEditSnapshot=null;await loadData();toast("Targets saved.");
 }
-function csvDownload(filename,rows){if(!rows.length)return toast("Nothing to export.");const headers=Object.keys(rows[0]),q=v=>`"${String(v??"").replace(/"/g,'""')}"`,csv="\ufeff"+headers.map(q).join(",")+"\n"+rows.map(r=>headers.map(h=>q(r[h])).join(",")).join("\n"),blob=new Blob([csv],{type:"text/csv;charset=utf-8"}),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+function csvCell(value){
+  let text=String(value??"");
+  // Preserve numeric fields. Store text that could be treated as a formula as text.
+  const unsafePrefix=/^[\s\p{Cf}]*[=+\-@＝＋－＠]|^[\p{Zs}\p{Cf}]*[\u0000-\u001F\u007F-\u009F]/u;
+  if(typeof value==="string" && unsafePrefix.test(text))text="'"+text;
+  return '"'+text.replace(/"/g,'""')+'"';
+}
+function csvDownload(filename,rows){
+  if(!rows.length)return toast("Nothing to export.");
+  const headers=Object.keys(rows[0]);
+  const lines=[headers.map(csvCell).join(","),...rows.map(row=>headers.map(key=>csvCell(row[key])).join(","))];
+  const blob=new Blob(["\ufeff"+lines.join("\n")],{type:"text/csv;charset=utf-8"});
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement("a");
+  link.href=url;
+  link.download=filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 function exportLeads(){if(!isManager())return;csvDownload(`UTO_CRM_Leads_${dateKey(new Date())}.csv`,filteredLeads().map(l=>({Agent:profileName(l.owner_user_id),Lead:l.name,Company:l.company||"",Priority:priorityLabel(l.priority),Job_Title:l.job_title||"",Type:l.lead_type,Status:statusLabel(l.status),Lost_Reason:l.lost_reason||"",Phone:l.phone||"",Email:l.email||"",Website:l.website||"",Wintrado_CRM_ID:l.wintrado_crm_id||"",Country:l.country||"",Days_Since_Activity:staleDays(l),Days_In_Status:statusAgeDays(l),Next_Follow_Up:l.next_follow_up?dateKey(l.next_follow_up):""})));}
 function exportActivity(){if(!isManager())return;csvDownload(`UTO_CRM_Activity_${dateKey(new Date())}.csv`,filteredInteractions().map(i=>{const l=leadById(i.lead_id);return {Date:fmtDate(i.interaction_at),Agent:profileName(i.agent_id),Lead:l?.name||"",Priority:priorityLabel(l?.priority),Job_Title:l?.job_title||"",Method:i.contact_method,Direction:i.direction,Outcome:statusLabel(i.status),Comment:i.comment,Next_Follow_Up:i.next_follow_up?dateKey(i.next_follow_up):""};}));}
 
@@ -2643,7 +2673,7 @@ async function loadData(silent=false){
 
     const far=await sb.from("crm_lead_attachments").select("*").order("created_at",{ascending:false}).limit(5000);
     if(far.error)throw new Error("File access failed: "+far.error.message);
-    const previousUrls=new Map(leadAttachments.filter(a=>a.storage_path&&a.signed_url).map(a=>[a.storage_path,{url:a.signed_url,until:a.signed_until}]));
+    const previousUrls=new Map(leadAttachments.filter(a=>a.storage_path&&hasFreshAttachmentUrl(a)).map(a=>[a.storage_path,{url:a.signed_url,until:a.signed_until}]));
     leadAttachments=(far.data||[]).map(row=>{
       const a=normalizeAttachmentRow(row);
       const cached=previousUrls.get(a.storage_path);
