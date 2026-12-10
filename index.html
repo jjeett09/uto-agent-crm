@@ -844,6 +844,8 @@ const SUPABASE_KEY = "sb_publishable_zKCpVfvTRQYdFGOfc5EkOw_JU8CIJzF";
 const LEAD_FILES_BUCKET = "crm-lead-files";
 const ATTACHMENT_LINK_TTL_SECONDS = 300;
 const ATTACHMENT_LINK_REFRESH_MS = 30_000;
+const ATTACHMENT_RASTER_TYPES = new Set(["image/avif","image/bmp","image/gif","image/jpeg","image/png","image/webp"]);
+const attachmentObjectUrls = new Set();
 let sb = null;
 let currentUser = null;
 let currentProfile = null;
@@ -879,6 +881,8 @@ let syncListenersBound = false;
 let activePage = "overview";
 let backgroundUiRefreshPending = false;
 let deferredUiRefreshTimer = null;
+let sessionResetPending = false;
+let sessionExpiryTimer = null;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]));
@@ -940,9 +944,29 @@ function attachmentSizeLabel(bytes){
 function attachmentsForLead(leadId){
   return leadAttachments.filter(a=>a.lead_id===leadId).sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
 }
+function isRasterAttachment(type){
+  return ATTACHMENT_RASTER_TYPES.has(String(type||"").toLowerCase());
+}
+function isInlineAttachment(a){
+  return isRasterAttachment(a.type) || a.type==="application/pdf";
+}
+function safeSignedAttachmentUrl(value){
+  if(!value)return "";
+  try{
+    const url=new URL(value);
+    const endpoint=new URL(SUPABASE_URL);
+    const path=endpoint.pathname.replace(/\/$/,"")+"/storage/v1/object/sign/"+LEAD_FILES_BUCKET+"/";
+    return url.origin===endpoint.origin && !url.username && !url.password &&
+      url.pathname.startsWith(path) && url.searchParams.has("token") ? url.href : "";
+  }catch{
+    return "";
+  }
+}
 function attachmentPreviewUrl(a){
-  const signedUrl=a.signed_until>Date.now()?a.signed_url:"";
-  return a.data_url||signedUrl||a.preview_url||"";
+  if(!isRasterAttachment(a.type))return "";
+  if(a.data_url?.startsWith("data:"+a.type+";base64,"))return a.data_url;
+  if(a.preview_url?.startsWith("blob:"+location.origin+"/"))return a.preview_url;
+  return a.signed_until>Date.now()?safeSignedAttachmentUrl(a.signed_url):"";
 }
 function normalizeAttachmentRow(a){
   return {
@@ -959,7 +983,7 @@ function normalizeAttachmentRow(a){
   };
 }
 function hasFreshAttachmentUrl(a){
-  return !!a.signed_url && a.signed_until>Date.now()+ATTACHMENT_LINK_REFRESH_MS;
+  return a.signed_until>Date.now()+ATTACHMENT_LINK_REFRESH_MS && !!safeSignedAttachmentUrl(a.signed_url);
 }
 async function getSignedAttachmentUrl(a){
   if(LOCAL_TEST)return a.data_url||"";
@@ -967,14 +991,14 @@ async function getSignedAttachmentUrl(a){
   const expiresAt=Date.now()+ATTACHMENT_LINK_TTL_SECONDS*1000;
   const r=await sb.storage.from(LEAD_FILES_BUCKET).createSignedUrl(a.storage_path,ATTACHMENT_LINK_TTL_SECONDS);
   if(r.error)throw new Error(r.error.message);
-  a.signed_url=r.data?.signedUrl||"";
+  a.signed_url=safeSignedAttachmentUrl(r.data?.signedUrl);
   a.signed_until=a.signed_url?expiresAt:0;
   return a.signed_url;
 }
 async function hydrateLeadAttachmentUrls(leadId){
   if(LOCAL_TEST)return;
   const needs=attachmentsForLead(leadId).filter(a=>
-    String(a.type||"").startsWith("image/") && a.storage_path && !hasFreshAttachmentUrl(a));
+    isRasterAttachment(a.type) && a.storage_path && !hasFreshAttachmentUrl(a));
   if(!needs.length)return;
   try{
     const expiresAt=Date.now()+ATTACHMENT_LINK_TTL_SECONDS*1000;
@@ -982,7 +1006,7 @@ async function hydrateLeadAttachmentUrls(leadId){
     if(r.error)throw r.error;
     const urls=new Map((r.data||[]).filter(row=>!row.error && row.signedUrl).map(row=>[row.path,row.signedUrl]));
     needs.forEach(a=>{
-      const url=urls.get(a.storage_path);
+      const url=safeSignedAttachmentUrl(urls.get(a.storage_path));
       if(!url)return;
       a.signed_url=url;
       a.signed_until=expiresAt;
@@ -992,43 +1016,70 @@ async function hydrateLeadAttachmentUrls(leadId){
     console.warn("Could not create image previews",e);
   }
 }
+async function openLeadAttachment(a){
+  const userId=currentUser?.id;
+  if(!userId || sessionResetPending)return;
+  const inline=isInlineAttachment(a);
+  const tab=inline?window.open("about:blank","_blank"):null;
+  if(tab)tab.opener=null;
+  try{
+    const signedUrl=await getSignedAttachmentUrl(a);
+    if(sessionResetPending || currentUser?.id!==userId){
+      tab?.close();
+      return;
+    }
+    if(!signedUrl)throw new Error("Could not create file link.");
+    const response=await fetch(signedUrl,{cache:"no-store",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer"});
+    if(!response.ok)throw new Error("Unable to read the attachment.");
+    const file=await response.blob();
+    if(sessionResetPending || currentUser?.id!==userId){
+      tab?.close();
+      return;
+    }
+
+    // Only open a typed raster image or PDF if the file response agrees with its metadata.
+    const preview=!!tab && inline && file.type===a.type;
+    const url=URL.createObjectURL(preview?file:new Blob([file],{type:"application/octet-stream"}));
+    attachmentObjectUrls.add(url);
+    if(preview){
+      tab.location.replace(url);
+    }else{
+      tab?.close();
+      const link=document.createElement("a");
+      link.href=url;
+      link.download=a.name||"Attachment";
+      link.click();
+    }
+    setTimeout(()=>{
+      if(attachmentObjectUrls.delete(url))URL.revokeObjectURL(url);
+    },60_000);
+  }catch(e){
+    tab?.close();
+    if(!sessionResetPending && currentUser?.id===userId)toast("Could not open file: "+e.message);
+  }
+}
 function renderLeadAttachments(leadId){
   const box=$("leadAttachmentList");
   if(!box)return;
   const arr=attachmentsForLead(leadId);
   box.innerHTML=arr.length?arr.map(a=>{
-    const image=String(a.type||"").startsWith("image/");
     const preview=attachmentPreviewUrl(a);
     return `<div class="attachment-item">
-      ${image&&preview?`<img class="attachment-thumb" src="${esc(preview)}" alt="${esc(a.name)}">`:``}
+      ${preview?`<img class="attachment-thumb" src="${esc(preview)}" alt="${esc(a.name)}">`:``}
       <div class="attachment-name" title="${esc(a.name)}">${esc(a.name)}</div>
       <div class="attachment-meta">${esc(a.type||"File")} · ${esc(attachmentSizeLabel(a.size))}</div>
       <div class="attachment-meta">Added ${esc(fmtShort(a.created_at))} · ${esc(profileName(a.created_by))}</div>
       <div class="attachment-actions">
-        <button class="btn" type="button" data-open-attachment="${a.id}">Open</button>
-        ${isManager()?`<button class="btn danger" type="button" data-remove-attachment="${a.id}">Remove</button>`:""}
+        <button class="btn" type="button" data-open-attachment="${esc(a.id)}">${isInlineAttachment(a)?"Open":"Download"}</button>
+        ${isManager()?`<button class="btn danger" type="button" data-remove-attachment="${esc(a.id)}">Remove</button>`:""}
       </div>
     </div>`;
   }).join(""):`<div class="empty">No files added to this lead yet.</div>`;
 
   box.querySelectorAll("[data-open-attachment]").forEach(btn=>{
-    btn.onclick=async()=>{
+    btn.onclick=()=>{
       const a=leadAttachments.find(x=>x.id===btn.dataset.openAttachment);
-      if(!a)return;
-      if(LOCAL_TEST){
-        window.open(a.data_url,"_blank","noopener,noreferrer");
-        return;
-      }
-      const tab=window.open("about:blank","_blank");
-      try{
-        const url=await getSignedAttachmentUrl(a);
-        if(!url)throw new Error("Could not create file link.");
-        if(tab)tab.location.href=url;
-        else window.open(url,"_blank","noopener,noreferrer");
-      }catch(e){
-        if(tab)tab.close();
-        toast("Could not open file: "+e.message);
-      }
+      if(a)void openLeadAttachment(a);
     };
   });
 
@@ -1051,13 +1102,12 @@ function renderPendingLeadAttachments(){
   const box=$("leadModalAttachmentList");
   if(!box)return;
   box.innerHTML=pendingLeadAttachments.length?pendingLeadAttachments.map(a=>{
-    const image=String(a.type||"").startsWith("image/");
     const preview=attachmentPreviewUrl(a);
     return `<div class="attachment-item">
-      ${image&&preview?`<img class="attachment-thumb" src="${esc(preview)}" alt="${esc(a.name)}">`:``}
+      ${preview?`<img class="attachment-thumb" src="${esc(preview)}" alt="${esc(a.name)}">`:``}
       <div class="attachment-name" title="${esc(a.name)}">${esc(a.name)}</div>
       <div class="attachment-meta">${esc(a.type||"File")} · ${esc(attachmentSizeLabel(a.size))}</div>
-      <div class="attachment-actions"><button class="btn danger" type="button" data-remove-pending-file="${a.temp_id}">Remove</button></div>
+      <div class="attachment-actions"><button class="btn danger" type="button" data-remove-pending-file="${esc(a.temp_id)}">Remove</button></div>
     </div>`;
   }).join(""):`<div class="empty">No files added yet.</div>`;
 
@@ -1102,7 +1152,7 @@ async function addPendingLeadFiles(){
           type:file.type||"application/octet-stream",
           size:file.size,
           file,
-          preview_url:String(file.type||"").startsWith("image/")?URL.createObjectURL(file):""
+          preview_url:isRasterAttachment(file.type)?URL.createObjectURL(file):""
         });
       }
     }
@@ -1346,7 +1396,7 @@ function renderOverviewQuick(){
     const companyCountry=[l.company,l.country].filter(Boolean).join(" · ")||"—";
     const nextFollow=l.next_follow_up?new Intl.DateTimeFormat("en-GB",{day:"2-digit",month:"short",year:"numeric"}).format(new Date(l.next_follow_up)):"—";
     const lastContact=l.last_contact_at?fmtShort(l.last_contact_at):"No activity yet";
-    return `<div class="overview-lead-row" data-lead="${l.id}">
+    return `<div class="overview-lead-row" data-lead="${esc(l.id)}">
       <div class="overview-lead-top">
         <div class="overview-lead-title">
           <span class="follow-name">${esc(l.name)}</span>
@@ -1368,7 +1418,7 @@ function renderOverviewQuick(){
   $("overviewLeadList").querySelectorAll(".overview-lead-row").forEach(r=>r.onclick=()=>openProfile(r.dataset.lead));
   const today=dateKey(new Date());
   const fs=visibleFollowups().filter(f=>f.due_date<=today).sort((a,b)=>a.due_date.localeCompare(b.due_date)).slice(0,6);
-  $("overviewFollowupList").innerHTML=fs.length?fs.map(f=>{const l=leadById(f.lead_id),state=f.due_date<today?"overdue":"today";return `<div class="follow-row" data-lead="${l.id}"><div><div class="follow-name">${esc(l.name)}</div><div class="follow-info">${isManager()?esc(profileName(l.owner_user_id))+" · ":""}${esc(statusLabel(l.status))}</div></div><div class="follow-time ${state}">${esc(f.due_date<today?"OVERDUE":"TODAY")} · ${esc(new Intl.DateTimeFormat("en-GB",{day:"2-digit",month:"short"}).format(new Date(f.due_date+"T12:00:00")))}</div></div>`;}).join(""):`<div class="empty">Nothing overdue or due today. ✅</div>`;
+  $("overviewFollowupList").innerHTML=fs.length?fs.map(f=>{const l=leadById(f.lead_id),state=f.due_date<today?"overdue":"today";return `<div class="follow-row" data-lead="${esc(l.id)}"><div><div class="follow-name">${esc(l.name)}</div><div class="follow-info">${isManager()?esc(profileName(l.owner_user_id))+" · ":""}${esc(statusLabel(l.status))}</div></div><div class="follow-time ${state}">${esc(f.due_date<today?"OVERDUE":"TODAY")} · ${esc(new Intl.DateTimeFormat("en-GB",{day:"2-digit",month:"short"}).format(new Date(f.due_date+"T12:00:00")))}</div></div>`;}).join(""):`<div class="empty">Nothing overdue or due today. ✅</div>`;
   $("overviewFollowupList").querySelectorAll(".follow-row").forEach(r=>r.onclick=()=>openProfile(r.dataset.lead));
 }
 
@@ -1437,7 +1487,7 @@ function renderManagerControlCenter(){
   });
   $("managerPerformanceBody").innerHTML=rows.length?rows.map(x=>{
     const cc=x.compliance.pct===null?"—":x.compliance.pct+"%",cls=x.compliance.pct===null?"":x.compliance.pct>=85?"compliance-good":x.compliance.pct>=65?"compliance-mid":"compliance-bad";
-    return `<tr class="manager-agent-row" data-agent="${x.agent.user_id}"><td><div class="manager-agent-name">${esc(x.agent.full_name||x.agent.email)}</div><div class="manager-agent-sub">${esc(x.agent.email||"")}</div></td><td>${x.aLeads.length}</td><td>${x.aInts.length}</td><td>${x.aFollow.length}</td><td class="${x.overdue.length?"attention":"good"}">${x.overdue.length}</td><td class="${x.stale.length?"attention":"good"}">${x.stale.length}</td><td class="${cls}">${cc}</td><td><div class="target-lines">Activities ${x.actual.activities}/${x.target.activities_target}<br>Follow-ups ${x.actual.completedFollowups}/${x.target.followups_target}<br>New Leads ${x.actual.newLeads}/${x.target.new_leads_target}</div></td><td>${x.converted}</td><td>${esc(fmtShort(x.last))}</td></tr>`;
+    return `<tr class="manager-agent-row" data-agent="${esc(x.agent.user_id)}"><td><div class="manager-agent-name">${esc(x.agent.full_name||x.agent.email)}</div><div class="manager-agent-sub">${esc(x.agent.email||"")}</div></td><td>${x.aLeads.length}</td><td>${x.aInts.length}</td><td>${x.aFollow.length}</td><td class="${x.overdue.length?"attention":"good"}">${x.overdue.length}</td><td class="${x.stale.length?"attention":"good"}">${x.stale.length}</td><td class="${cls}">${cc}</td><td><div class="target-lines">Activities ${x.actual.activities}/${x.target.activities_target}<br>Follow-ups ${x.actual.completedFollowups}/${x.target.followups_target}<br>New Leads ${x.actual.newLeads}/${x.target.new_leads_target}</div></td><td>${x.converted}</td><td>${esc(fmtShort(x.last))}</td></tr>`;
   }).join(""):`<tr><td colspan="10" class="empty">No active agent matches this selection.</td></tr>`;
   $("managerPerformanceBody").querySelectorAll(".manager-agent-row").forEach(row=>row.onclick=()=>{
     selectedAgentId=row.dataset.agent;
@@ -1463,7 +1513,7 @@ function renderPipeline(){
 function renderAgenda(){
   const fs=visibleFollowups().sort((a,b)=>a.due_date.localeCompare(b.due_date)),today=dateKey(new Date());
   $("agendaSummary").textContent=`${fs.length} open task${fs.length===1?"":"s"}`;
-  $("agendaList").innerHTML=fs.length?fs.slice(0,12).map(f=>{const l=leadById(f.lead_id),state=f.due_date<today?"overdue":f.due_date===today?"today":"upcoming",label=state==="overdue"?"OVERDUE":state==="today"?"TODAY":"UPCOMING";return `<div class="agenda-row" data-lead="${l.id}"><div class="agenda-state ${state}">${label}<br>${esc(new Intl.DateTimeFormat("en-GB",{day:"2-digit",month:"short"}).format(new Date(f.due_date+"T12:00:00")))}</div><div><div class="follow-name">${esc(l.name)} ${priorityBadge(l.priority)} ${jobTitleBadge(l.job_title)}</div><div class="follow-info">${esc(statusLabel(l.status))}${isManager()?` · ${esc(profileName(l.owner_user_id))}`:""}</div></div><button class="btn" type="button">Open</button></div>`;}).join(""):`<div class="empty">No open agenda items. ✅</div>`;
+  $("agendaList").innerHTML=fs.length?fs.slice(0,12).map(f=>{const l=leadById(f.lead_id),state=f.due_date<today?"overdue":f.due_date===today?"today":"upcoming",label=state==="overdue"?"OVERDUE":state==="today"?"TODAY":"UPCOMING";return `<div class="agenda-row" data-lead="${esc(l.id)}"><div class="agenda-state ${state}">${label}<br>${esc(new Intl.DateTimeFormat("en-GB",{day:"2-digit",month:"short"}).format(new Date(f.due_date+"T12:00:00")))}</div><div><div class="follow-name">${esc(l.name)} ${priorityBadge(l.priority)} ${jobTitleBadge(l.job_title)}</div><div class="follow-info">${esc(statusLabel(l.status))}${isManager()?` · ${esc(profileName(l.owner_user_id))}`:""}</div></div><button class="btn" type="button">Open</button></div>`;}).join(""):`<div class="empty">No open agenda items. ✅</div>`;
   $("agendaList").querySelectorAll(".agenda-row").forEach(r=>r.onclick=()=>openProfile(r.dataset.lead));
 }
 function renderManagerAnalytics(){
@@ -1488,7 +1538,7 @@ function renderManagerAnalytics(){
 
   const attentionHtml=att.length?att.slice(0,12).map(l=>{
     const over=followups.some(f=>f.lead_id===l.id&&f.status==="open"&&f.due_date<dateKey(new Date()));
-    return `<div class="follow-row" data-lead="${l.id}">
+    return `<div class="follow-row" data-lead="${esc(l.id)}">
       <div>
         <div class="follow-name">${esc(l.name)} ${priorityBadge(l.priority)}</div>
         <div class="follow-info">${esc(profileName(l.owner_user_id))} · ${staleDays(l)} days since activity${over?" · OVERDUE":""}</div>
@@ -1519,7 +1569,7 @@ function renderManagerCalendar(){
       ${items.slice(0,4).map(f=>{
         const l=leadById(f.lead_id);
         const owner=isManager()?` · ${esc(profileName(l.owner_user_id))}`:"";
-        return `<div class="cal-item ${f.status==="completed"?"done":""}" data-lead="${l.id}">${f.status==="completed"?"✓ ":""}${esc(l.name)}${owner}</div>`;
+        return `<div class="cal-item ${f.status==="completed"?"done":""}" data-lead="${esc(l.id)}">${f.status==="completed"?"✓ ":""}${esc(l.name)}${owner}</div>`;
       }).join("")}
       ${items.length>4?`<div class="cal-item">+${items.length-4} more</div>`:""}
     </div>`;
@@ -1847,7 +1897,7 @@ function activityHtml(i){
     <div class="meta"><span class="pill">${methodIcon(i.contact_method)} ${esc(i.contact_method)}</span><span class="pill purple">${esc(i.direction==="inbound"?"Inbound":"Outbound")}</span><span class="pill ${i.status==="converted"?"green":i.status==="not_interested"?"red":"orange"}">${esc(statusLabel(i.status))}</span>${isManager()?`<span class="pill">${esc(profileName(i.agent_id))}</span>`:""}</div>
     <div class="comment">${esc(i.comment)}</div>
     ${activityCommentsHtml(i)}
-    <button class="activity-add-comment" data-activity-comment="${i.id}" type="button">＋ Add comment</button>
+    <button class="activity-add-comment" data-activity-comment="${esc(i.id)}" type="button">＋ Add comment</button>
     ${i.next_follow_up?`<div class="follow ${overdue?"overdue":""}">📅 Next follow-up: ${esc(fmtDate(i.next_follow_up))}</div>`:""}
   </div>`;
 }
@@ -1883,7 +1933,7 @@ function renderFollowups(){
     const companyCountry=[l.company,l.country].filter(Boolean).join(" · ")||"—";
     const lastContact=l.last_contact_at?fmtShort(l.last_contact_at):"No activity yet";
     const due=new Intl.DateTimeFormat("en-GB",{day:"2-digit",month:"short",year:"numeric"}).format(new Date(f.due_date+"T12:00:00"));
-    return `<div class="follow-row follow-expanded" data-lead="${l.id}">
+    return `<div class="follow-row follow-expanded" data-lead="${esc(l.id)}">
       <div class="follow-cell">
         <div class="follow-label">Lead</div>
         <div class="follow-name">${esc(l.name)} ${priorityBadge(l.priority)} ${jobTitleBadge(l.job_title)}</div>
@@ -1914,7 +1964,7 @@ function renderFollowups(){
 function renderLeads(){
   const arr=filteredLeads().sort((a,b)=>new Date(b.updated_at||b.created_at)-new Date(a.updated_at||a.created_at));
   $("leadCount").textContent=`${arr.length} lead${arr.length===1?"":"s"}`;
-  $("leadsBody").innerHTML=arr.length?arr.map(l=>`<tr data-id="${l.id}">
+  $("leadsBody").innerHTML=arr.length?arr.map(l=>`<tr data-id="${esc(l.id)}">
     <td><div class="lead-name">${esc(l.name)}</div><div class="muted">${esc(l.company||l.country||"")}${l.wintrado_crm_id?` · Wintrado: ${esc(l.wintrado_crm_id)}`:""}${staleDays(l)>=7?` · <span class="stale-badge">STALE ${staleDays(l)}d</span>`:""}</div></td>
     <td>${priorityBadge(l.priority)}</td><td>${jobTitleBadge(l.job_title)}</td><td>${esc(l.lead_type==="existing"?"Existing":"Potential")}</td>
     <td><span class="pill ${l.status==="converted"?"green":l.status==="not_interested"?"red":"orange"}">${esc(statusLabel(l.status))}</span>${l.status==="not_interested"&&l.lost_reason?`<div class="muted">${esc(l.lost_reason)}</div>`:""}</td>
@@ -1952,7 +2002,7 @@ function fillLeadSelects(force=false){
   }
 
   const arr=leads.filter(relevantLead).sort((a,b)=>a.name.localeCompare(b.name));
-  select.innerHTML=arr.map(l=>`<option value="${l.id}">${esc(l.name)} · ${esc(l.job_title||"No title")} · ${esc(statusLabel(l.status))}</option>`).join("");
+  select.innerHTML=arr.map(l=>`<option value="${esc(l.id)}">${esc(l.name)} · ${esc(l.job_title||"No title")} · ${esc(statusLabel(l.status))}</option>`).join("");
 
   if(interactionSelectedLeadId && arr.some(l=>l.id===interactionSelectedLeadId)){
     select.value=interactionSelectedLeadId;
@@ -1965,14 +2015,14 @@ function fillLeadSelects(force=false){
 function fillManagerSelect(){
   if(!isManager()) return;
   const agents=profiles.filter(p=>p.active!==false && p.role==="agent");
-  $("managerAgentSelect").innerHTML=`<option value="">All Agents</option>`+agents.map(p=>`<option value="${p.user_id}">${esc(p.full_name||p.email)}</option>`).join("");
-  $("followAgentFilter").innerHTML=`<option value="">All Agents</option>`+agents.map(p=>`<option value="${p.user_id}">${esc(p.full_name||p.email)}</option>`).join("");
+  $("managerAgentSelect").innerHTML=`<option value="">All Agents</option>`+agents.map(p=>`<option value="${esc(p.user_id)}">${esc(p.full_name||p.email)}</option>`).join("");
+  $("followAgentFilter").innerHTML=`<option value="">All Agents</option>`+agents.map(p=>`<option value="${esc(p.user_id)}">${esc(p.full_name||p.email)}</option>`).join("");
   $("managerAgentSelect").value=selectedAgentId||"";
   if(!$("followAgentFilter").value || selectedAgentId) $("followAgentFilter").value=selectedAgentId||"";
-  const agentOptions=agents.map(p=>`<option value="${p.user_id}">${esc(p.full_name||p.email)}</option>`).join("");
+  const agentOptions=agents.map(p=>`<option value="${esc(p.user_id)}">${esc(p.full_name||p.email)}</option>`).join("");
   $("leadOwner").innerHTML=agentOptions;$("targetAgent").innerHTML=agentOptions;$("profileReassignAgent").innerHTML=agentOptions;
   const allPeople=profiles.filter(p=>p.active!==false);
-  $("auditAgentFilter").innerHTML=`<option value="">All Users</option>`+allPeople.map(p=>`<option value="${p.user_id}">${esc(p.full_name||p.email)}</option>`).join("");
+  $("auditAgentFilter").innerHTML=`<option value="">All Users</option>`+allPeople.map(p=>`<option value="${esc(p.user_id)}">${esc(p.full_name||p.email)}</option>`).join("");
 }
 function openLeadModal(existing=null){
   leadEditSnapshot=existing?JSON.parse(JSON.stringify(existing)):null;
@@ -2798,14 +2848,85 @@ function togglePasswordVisibility(){
   $("togglePasswordBtn").title=show?"Hide password":"Show password";
 }
 
+function isUsableSession(session){
+  return !!session?.user?.id && Number(session.expires_at)*1000>Date.now();
+}
+function watchSessionExpiry(session){
+  clearTimeout(sessionExpiryTimer);
+  const delay=Number(session.expires_at)*1000-Date.now();
+  sessionExpiryTimer=setTimeout(()=>{
+    if(currentUser?.id===session.user.id)resetCrmSession();
+  },Math.min(Math.max(0,delay),2_147_483_647));
+}
+function resetCrmSession(){
+  if(sessionResetPending)return;
+  sessionResetPending=true;
+  document.body.style.visibility="hidden";
+  clearTimeout(sessionExpiryTimer);
+  clearTimeout(cloudRefreshTimer);
+  teardownLiveSync();
+  clearPendingLeadAttachments();
+  attachmentObjectUrls.forEach(url=>URL.revokeObjectURL(url));
+  attachmentObjectUrls.clear();
+  currentUser=null;
+  currentProfile=null;
+  profiles=[];
+  leads=[];
+  interactions=[];
+  activityComments=[];
+  leadAttachments=[];
+  followups=[];
+  managerNotes=[];
+  targets=[];
+  auditLog=[];
+  // Reload to discard the rendered application and any open dialogs.
+  location.reload();
+}
+function handleAuthChange(event,session){
+  if(sessionResetPending || !currentUser)return;
+  if(event==="SIGNED_OUT" || !isUsableSession(session) || currentUser.id!==session.user.id){
+    resetCrmSession();
+    return;
+  }
+  watchSessionExpiry(session);
+}
+async function signOutCrm(){
+  if(LOCAL_TEST){resetCrmSession();return;}
+  const button=$("logoutBtn");
+  button.disabled=true;
+  try{
+    const {error}=await sb.auth.signOut();
+    if(error)throw error;
+    resetCrmSession();
+  }catch{
+    toast("Could not sign out. Please try again.");
+    button.disabled=false;
+  }
+}
 async function prodLogin(){
   $("loginError").textContent="";
   const email=$("loginEmail").value.trim(), password=$("loginPassword").value;
   const r=await sb.auth.signInWithPassword({email,password});
   if(r.error){ $("loginError").textContent=r.error.message; return; }
   persistLoginPreferences();
-  currentUser=r.data.user;
-  try{ await loadData(); hide("loginView");show("appView");setupLiveSync(); }catch(e){ $("loginError").textContent=e.message;await sb.auth.signOut(); }
+  if(sessionResetPending)return;
+  if(!isUsableSession(r.data.session)){
+    $("loginError").textContent="A valid session could not be started.";
+    return;
+  }
+  currentUser=r.data.session.user;
+  watchSessionExpiry(r.data.session);
+  try{
+    await loadData();
+    if(sessionResetPending)return;
+    hide("loginView");show("appView");setupLiveSync();
+  }catch(e){
+    clearTimeout(sessionExpiryTimer);
+    currentUser=null;
+    currentProfile=null;
+    $("loginError").textContent=e.message;
+    await sb.auth.signOut();
+  }
 }
 async function init(){
   if(LOCAL_TEST){
@@ -2813,18 +2934,29 @@ async function init(){
     $("demoLoginBtn").onclick=demoLogin;
   } else {
     sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY);
+    sb.auth.onAuthStateChange(handleAuthChange);
     setSyncState("syncing","Connecting");
     initLoginPreferences();
     $("togglePasswordBtn").onclick=togglePasswordVisibility;
     $("rememberPasswordCheck").addEventListener("change",()=>{if(!$("rememberPasswordCheck").checked)persistLoginPreferences();});
     $("prodLoginFields").addEventListener("submit",e=>{e.preventDefault();prodLogin();});
     const r=await sb.auth.getSession();
-    if(r.data.session){
+    if(isUsableSession(r.data.session) && !sessionResetPending){
       currentUser=r.data.session.user;
-      try{await loadData();hide("loginView");show("appView");setupLiveSync();}catch(e){console.error(e);}
+      watchSessionExpiry(r.data.session);
+      try{
+        await loadData();
+        if(!sessionResetPending){hide("loginView");show("appView");setupLiveSync();}
+      }catch(e){console.error(e);}
     }
   }
-  $("logoutBtn").onclick=async()=>{ teardownLiveSync();if(!LOCAL_TEST)await sb.auth.signOut();currentUser=null;currentProfile=null;selectedAgentId="";leadEditSnapshot=null;interactionLeadSnapshot=null;interactionSelectedLeadId="";interactionSaving=false;interactionOpenedFromLead=false;pendingLeadAttachments=[];agentLeadDetailsSnapshot=null;agentLeadDetailsSaving=false;hide("appView");show("loginView"); };
+  $("logoutBtn").onclick=signOutCrm;
+  window.addEventListener("pagehide",event=>{
+    if(event.persisted && currentUser)document.body.style.visibility="hidden";
+  });
+  window.addEventListener("pageshow",event=>{
+    if(event.persisted && currentUser)resetCrmSession();
+  });
   $("newLeadBtn").onclick=()=>openLeadModal();
   $("logInteractionBtn").onclick=()=>openInteractionModal();
   $("saveLeadBtn").onclick=saveLead;
