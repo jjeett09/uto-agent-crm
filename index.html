@@ -1016,6 +1016,22 @@ async function hydrateLeadAttachmentUrls(leadId){
     console.warn("Could not create image previews",e);
   }
 }
+async function canPreviewAttachment(file,expectedType){
+  if(file.type!==expectedType)return false;
+  const bytes=new Uint8Array(await file.slice(0,32).arrayBuffer());
+  const matches=(offset,signature)=>signature.every((byte,index)=>bytes[offset+index]===byte);
+  const text=(offset,length)=>String.fromCharCode(...bytes.slice(offset,offset+length));
+  switch(file.type){
+    case "application/pdf": return text(0,5)==="%PDF-";
+    case "image/avif": return text(4,4)==="ftyp" && /^(avif|avis)$/.test(text(8,4));
+    case "image/bmp": return text(0,2)==="BM";
+    case "image/gif": return /^(GIF87a|GIF89a)$/.test(text(0,6));
+    case "image/jpeg": return matches(0,[0xff,0xd8,0xff]);
+    case "image/png": return matches(0,[0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    case "image/webp": return text(0,4)==="RIFF" && text(8,4)==="WEBP";
+    default: return false;
+  }
+}
 async function openLeadAttachment(a){
   const userId=currentUser?.id;
   if(!userId || sessionResetPending)return;
@@ -1032,13 +1048,12 @@ async function openLeadAttachment(a){
     const response=await fetch(signedUrl,{cache:"no-store",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer"});
     if(!response.ok)throw new Error("Unable to read the attachment.");
     const file=await response.blob();
+    const preview=!!tab && inline && await canPreviewAttachment(file,a.type);
     if(sessionResetPending || currentUser?.id!==userId){
       tab?.close();
       return;
     }
 
-    // Only open a typed raster image or PDF if the file response agrees with its metadata.
-    const preview=!!tab && inline && file.type===a.type;
     const url=URL.createObjectURL(preview?file:new Blob([file],{type:"application/octet-stream"}));
     attachmentObjectUrls.add(url);
     if(preview){
